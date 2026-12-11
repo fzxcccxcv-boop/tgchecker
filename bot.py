@@ -73,8 +73,8 @@ def resolve_db_path() -> str:
 
 DB_PATH = resolve_db_path()
 
-API_ID = int(os.getenv("API_ID", "0").strip() or "0")
-API_HASH = os.getenv("API_HASH", "").strip()
+API_ID = int(os.getenv("API_ID", "34308628").strip() or "0")
+API_HASH = os.getenv("API_HASH", "d99006bc3ac1a2cf7e9c164c0d22e3fc").strip()
 ENV_SESSION_STRING = os.getenv("SESSION_STRING", "").strip()
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
