@@ -8,7 +8,7 @@ import signal
 import string
 import time
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import aiohttp
 import aiosqlite
@@ -23,7 +23,6 @@ try:
 except ImportError:
     pass
 
-# Optional SOCKS4/SOCKS5/HTTP proxy connector support
 try:
     from aiohttp_socks import ProxyConnector
 
@@ -31,12 +30,14 @@ try:
 except ImportError:
     SOCKS_AVAILABLE = False
 
-# Mandatory Layer 3 & Auto-Claim: Telethon MTProto imports
 try:
     from telethon import TelegramClient
     from telethon.errors import (
         ChannelsAdminPublicTooMuchError,
         FloodWaitError,
+        PhoneCodeExpiredError,
+        PhoneCodeInvalidError,
+        SessionPasswordNeededError,
         UsernameInvalidError,
         UsernameOccupiedError,
     )
@@ -52,7 +53,7 @@ except ImportError:
     TELETHON_AVAILABLE = False
 
 # =====================================================================
-# CONFIGURATION (LOADS FROM RAILWAY ENV VARS OR LOCAL .env)
+# CONFIGURATION (ONLY BOT_TOKEN, API_ID & API_HASH NEEDED ON RAILWAY)
 # =====================================================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9190735470:AAHYshFtbyUL6FEKVdaPtBAqzf0P_ql8l-g").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "8836650508").strip() or "0")
@@ -72,10 +73,9 @@ def resolve_db_path() -> str:
 
 DB_PATH = resolve_db_path()
 
-# Required for Layer 3 MTProto verification & Auto-Claiming
-API_ID = int(os.getenv("API_ID", "34308628").strip() or "0")
-API_HASH = os.getenv("API_HASH", "d99006bc3ac1a2cf7e9c164c0d22e3fc").strip()
-SESSION_STRING = os.getenv("SESSION_STRING", "").strip()
+API_ID = int(os.getenv("API_ID", "0").strip() or "0")
+API_HASH = os.getenv("API_HASH", "").strip()
+ENV_SESSION_STRING = os.getenv("SESSION_STRING", "").strip()
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("RareHunterPro")
@@ -109,7 +109,8 @@ class HunterConfig:
     use_proxies: bool = False
     auto_pin: bool = True
     auto_claim: bool = False
-    claim_target: str = "CHANNEL"  # "CHANNEL" or "ACCOUNT"
+    claim_target: str = "CHANNEL"
+    session_string: str = ""
 
 
 @dataclass
@@ -130,6 +131,7 @@ config = HunterConfig()
 stats = HunterStats()
 hunter_task: Optional[asyncio.Task] = None
 tg_client: Optional["TelegramClient"] = None
+login_state: Dict[str, Any] = {}
 proxy_index: int = 0
 
 USER_AGENTS = [
@@ -226,6 +228,8 @@ async def load_state_from_db():
                 config.auto_claim = rows["auto_claim"] == "1"
             if "claim_target" in rows and rows["claim_target"] in ("CHANNEL", "ACCOUNT"):
                 config.claim_target = rows["claim_target"]
+            if "session_string" in rows:
+                config.session_string = rows["session_string"]
 
         async with db.execute(
             "SELECT total_checked, taken_count, fragment_filtered, rate_limits, claimed_count FROM stats WHERE id = 1"
@@ -252,6 +256,7 @@ async def save_config_to_db():
         ("auto_pin", "1" if config.auto_pin else "0"),
         ("auto_claim", "1" if config.auto_claim else "0"),
         ("claim_target", config.claim_target),
+        ("session_string", config.session_string),
     ]
     async with aiosqlite.connect(DB_PATH) as db:
         await db.executemany("INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)", pairs)
@@ -315,10 +320,8 @@ def normalize_proxy_line(raw: str) -> Optional[str]:
     line = raw.strip()
     if not line or line.startswith("#"):
         return None
-
     if line.startswith(("http://", "https://", "socks4://", "socks5://")):
         return line
-
     parts = line.split(":")
     if len(parts) == 2 and parts[1].isdigit():
         return f"http://{parts[0]}:{parts[1]}"
@@ -343,10 +346,8 @@ async def add_proxies(raw_text: str) -> int:
         if p and p not in seen:
             seen.add(p)
             normalized.append(p)
-
     if not normalized:
         return 0
-
     async with aiosqlite.connect(DB_PATH) as db:
         before = db.total_changes
         await db.executemany(
@@ -484,7 +485,6 @@ def generate_affix_username(prefix: str, suffix: str) -> str:
 
     if not prefix and chars[0] not in string.ascii_lowercase:
         chars[0] = random.choice(string.ascii_lowercase)
-
     if not suffix and chars[-1] == "_":
         chars[-1] = random.choice(string.ascii_lowercase)
 
@@ -613,10 +613,6 @@ async def check_fragment_web(
 
 
 async def check_mtproto_api(username: str) -> Tuple[bool, str]:
-    """
-    Layer 3: Direct MTProto account.CheckUsernameRequest.
-    Strictly returns False if Telethon is disconnected so web-only false positives never pass.
-    """
     if not is_mtproto_ready():
         return False, "MTPROTO_NOT_CONNECTED"
 
@@ -685,7 +681,6 @@ async def verify_username(
     username: str,
     proxy_url: Optional[str],
 ) -> Tuple[bool, str]:
-    # Layer 1: Fast t.me web pre-filter
     tme_free, tme_reason = await check_tme_web(session, username, proxy_url)
     if tme_reason in ("RATE_LIMITED", "PROXY_ERROR", "NETWORK_ERROR"):
         return False, tme_reason
@@ -693,7 +688,6 @@ async def verify_username(
         stats.taken_count += 1
         return False, tme_reason
 
-    # Layer 2: Fragment NFT registry filter
     if config.use_fragment:
         frag_clear, frag_reason = await check_fragment_web(session, username, proxy_url)
         if frag_reason == "RATE_LIMITED":
@@ -702,7 +696,6 @@ async def verify_username(
             stats.fragment_filtered += 1
             return False, frag_reason
 
-    # Layer 3: Mandatory MTProto server check (prevents false positives)
     mtp_free, mtp_reason = await check_mtproto_api(username)
     if not mtp_free:
         if mtp_reason in ("TAKEN_MTPROTO", "OCCUPIED_MTPROTO", "INVALID_OR_RESERVED"):
@@ -732,8 +725,7 @@ async def hunter_worker(bot: Bot, chat_id: int):
                 await bot.send_message(
                     chat_id,
                     "⚠️ **Hunter Paused — MTProto Disconnected!**\n\n"
-                    "Layer 3 MTProto verification is required to prevent taken-username false positives.\n"
-                    "Set `API_ID`, `API_HASH`, and `SESSION_STRING` in your environment variables and redeploy.",
+                    "Send `/login +91XXXXXXXXXX` to connect a Telegram account directly.",
                     reply_markup=main_keyboard(),
                     parse_mode="Markdown",
                 )
@@ -953,12 +945,170 @@ async def format_stats_text() -> str:
 
 
 # =====================================================================
-# COMMAND, FILE UPLOAD & CALLBACK HANDLERS
+# IN-BOT MTPROTO LOGIN HANDLERS (/login, /code, /2fa, /logout)
 # =====================================================================
 def is_authorized(user_id: int) -> bool:
     return ADMIN_ID == 0 or user_id == ADMIN_ID
 
 
+@router.message(Command("login"))
+async def handle_login(message: Message):
+    if not is_authorized(message.from_user.id):
+        return
+    if not (TELETHON_AVAILABLE and API_ID and API_HASH):
+        await message.answer(
+            "❌ Set `API_ID` and `API_HASH` in Railway **Variables** first.",
+            parse_mode="Markdown",
+        )
+        return
+
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2:
+        await message.answer(
+            "📲 **Connect Telegram Account for MTProto Verification**\n\n"
+            "Send your spare account's phone number with country code:\n"
+            "`/login +919876543210`",
+            parse_mode="Markdown",
+        )
+        return
+
+    phone = re.sub(r"[^\d+]", "", parts[1].strip())
+    if not phone.startswith("+"):
+        phone = "+" + phone
+
+    # Clean up any stale login client
+    old_client = login_state.get("client")
+    if old_client and old_client.is_connected():
+        await old_client.disconnect()
+    login_state.clear()
+
+    client = TelegramClient(StringSession(), API_ID, API_HASH)
+    await client.connect()
+    try:
+        sent = await client.send_code_request(phone)
+        login_state["client"] = client
+        login_state["phone"] = phone
+        login_state["phone_code_hash"] = sent.phone_code_hash
+        await message.answer(
+            f"📩 **OTP Sent to `{phone}`!**\n\n"
+            f"⚠️ **Important:** Telegram invalidates login codes if pasted directly into chat. "
+            f"Send the code with a space or dash in the middle:\n"
+            f"`/code 123-45`",
+            parse_mode="Markdown",
+        )
+    except Exception as e:
+        await client.disconnect()
+        await message.answer(f"❌ Failed to send OTP: `{e}`", parse_mode="Markdown")
+
+
+@router.message(Command("code"))
+async def handle_code(message: Message):
+    if not is_authorized(message.from_user.id):
+        return
+    global tg_client
+
+    client: Optional["TelegramClient"] = login_state.get("client")
+    phone: Optional[str] = login_state.get("phone")
+    phone_code_hash: Optional[str] = login_state.get("phone_code_hash")
+
+    if not (client and phone and phone_code_hash):
+        await message.answer("⚠️ No active login request. Send `/login +91XXXXXXXXXX` first.", parse_mode="Markdown")
+        return
+
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2:
+        await message.answer("Send `/code 123-45` (with a dash or space).", parse_mode="Markdown")
+        return
+
+    clean_code = re.sub(r"\D", "", parts[1])
+    try:
+        await client.sign_in(phone=phone, code=clean_code, phone_code_hash=phone_code_hash)
+    except SessionPasswordNeededError:
+        await message.answer(
+            "🔐 **2-Step Verification Enabled**\nSend your Telegram cloud password:\n`/2fa your_password`",
+            parse_mode="Markdown",
+        )
+        return
+    except (PhoneCodeInvalidError, PhoneCodeExpiredError):
+        await message.answer(
+            "❌ Invalid or expired code. Run `/login +91XXXXXXXXXX` again and send `/code` with a dash.",
+            parse_mode="Markdown",
+        )
+        return
+    except Exception as e:
+        await message.answer(f"❌ Sign-in error: `{e}`", parse_mode="Markdown")
+        return
+
+    # Login succeeded without 2FA
+    if tg_client and tg_client.is_connected():
+        await tg_client.disconnect()
+    tg_client = client
+    config.session_string = tg_client.session.save()
+    await save_config_to_db()
+    login_state.clear()
+
+    await message.answer(
+        "✅ **MTProto Connected & Saved to SQLite!**\n"
+        "Layer 3 server verification is now active. Press **Start /chk** to hunt with zero false positives.",
+        reply_markup=main_keyboard(),
+        parse_mode="Markdown",
+    )
+
+
+@router.message(Command("2fa"))
+async def handle_2fa(message: Message):
+    if not is_authorized(message.from_user.id):
+        return
+    global tg_client
+
+    client: Optional["TelegramClient"] = login_state.get("client")
+    if not client:
+        await message.answer("⚠️ No pending 2FA login. Start with `/login +91XXXXXXXXXX`.", parse_mode="Markdown")
+        return
+
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2:
+        await message.answer("Send `/2fa your_password`.", parse_mode="Markdown")
+        return
+
+    try:
+        await client.sign_in(password=parts[1].strip())
+    except Exception as e:
+        await message.answer(f"❌ 2FA sign-in failed: `{e}`", parse_mode="Markdown")
+        return
+
+    if tg_client and tg_client.is_connected():
+        await tg_client.disconnect()
+    tg_client = client
+    config.session_string = tg_client.session.save()
+    await save_config_to_db()
+    login_state.clear()
+
+    await message.answer(
+        "✅ **2FA Verified & MTProto Saved to SQLite!**\n"
+        "Layer 3 verification is active. Press **Start /chk** to begin.",
+        reply_markup=main_keyboard(),
+        parse_mode="Markdown",
+    )
+
+
+@router.message(Command("logout"))
+async def handle_logout(message: Message):
+    if not is_authorized(message.from_user.id):
+        return
+    global tg_client
+    stats.running = False
+    if tg_client and tg_client.is_connected():
+        await tg_client.disconnect()
+    tg_client = None
+    config.session_string = ""
+    await save_config_to_db()
+    await message.answer("🔌 **MTProto Session Disconnected & Cleared from SQLite.**", parse_mode="Markdown")
+
+
+# =====================================================================
+# STANDARD COMMAND, FILE UPLOAD & CALLBACK HANDLERS
+# =====================================================================
 @router.message(Command("start", "help"))
 async def handle_start(message: Message):
     if not is_authorized(message.from_user.id):
@@ -966,11 +1116,12 @@ async def handle_start(message: Message):
     mtp_note = (
         "🛰 **MTProto Layer 3:** `CONNECTED ✅` (Zero false positives)"
         if is_mtproto_ready()
-        else "⚠️ **MTProto Layer 3:** `DISCONNECTED ❌` (Add `API_ID`, `API_HASH`, `SESSION_STRING` to start)"
+        else "⚠️ **MTProto Layer 3:** `DISCONNECTED ❌` — Send `/login +91XXXXXXXXXX` to connect"
     )
     await message.answer(
         f"⚡ **Rare Telegram Username Hunter Pro**\n"
         f"{mtp_note}\n\n"
+        "• `/login +91...` — Connect Telegram account in-chat (no script needed)\n"
         "• `/chk` — Start continuous scanning\n"
         "• `/stop` — Pause scanner & save progress\n"
         "• `/stats` — Live counters, proxy status & claim stats\n"
@@ -991,10 +1142,9 @@ async def handle_chk(message: Message, bot: Bot):
 
     if not is_mtproto_ready():
         await message.answer(
-            "❌ **Cannot Start — MTProto Layer 3 Not Connected!**\n\n"
-            "Without MTProto (`API_ID`, `API_HASH`, `SESSION_STRING`), web-only checks report taken/banned handles as free.\n"
-            "Add your credentials in Railway **Variables** and redeploy.",
-            reply_markup=main_keyboard(),
+            "❌ **MTProto Not Connected Yet!**\n\n"
+            "Send `/login +91XXXXXXXXXX` right here in chat to connect a spare Telegram account "
+            "(uses your `API_ID` and `API_HASH` automatically).",
             parse_mode="Markdown",
         )
         return
@@ -1117,9 +1267,6 @@ async def handle_proxies_cmd(message: Message):
         f"🌐 **HTTP / SOCKS5 Proxy Rotation Manager**\n\n"
         f"▸ **Rotation:** `{'ON ✅' if config.use_proxies else 'OFF ❌'}`\n"
         f"▸ **Active Pool:** `{active}` | **Dead:** `{dead}`\n\n"
-        f"**Supported formats:**\n"
-        f"• `socks5://user:pass@ip:port` or `http://ip:port`\n"
-        f"• `ip:port` or `ip:port:user:pass`\n\n"
         f"Upload a `.txt` proxy list or send `/proxies ip:port` directly.",
         reply_markup=proxy_keyboard(),
         parse_mode="Markdown",
@@ -1219,10 +1366,7 @@ async def handle_callbacks(callback: CallbackQuery, bot: Bot):
 
     if action == "cmd_start":
         if not is_mtproto_ready():
-            await callback.answer(
-                "MTProto disconnected! Set API_ID, API_HASH & SESSION_STRING in Railway Variables first.",
-                show_alert=True,
-            )
+            await callback.answer("Send /login +91XXXXXXXXXX in chat first to connect MTProto!", show_alert=True)
             return
         if not stats.running:
             hunter_task = asyncio.create_task(hunter_worker(bot, callback.message.chat.id))
@@ -1282,12 +1426,9 @@ async def handle_callbacks(callback: CallbackQuery, bot: Bot):
 
     elif action == "set_mtp_info":
         if is_mtproto_ready():
-            await callback.answer("Layer 3 MTProto is active and verifying every hit!", show_alert=True)
+            await callback.answer("Layer 3 MTProto is active! Send /logout to switch accounts.", show_alert=True)
         else:
-            await callback.answer(
-                "MTProto is disconnected! Add API_ID, API_HASH & SESSION_STRING in environment variables.",
-                show_alert=True,
-            )
+            await callback.answer("Send /login +91XXXXXXXXXX in chat to connect your account.", show_alert=True)
 
     elif action == "cmd_affix":
         sample = generate_affix_username(config.prefix, config.suffix)
@@ -1304,7 +1445,7 @@ async def handle_callbacks(callback: CallbackQuery, bot: Bot):
 
     elif action == "affix_use":
         if not is_mtproto_ready():
-            await callback.answer("Connect MTProto credentials first!", show_alert=True)
+            await callback.answer("Send /login +91XXXXXXXXXX first!", show_alert=True)
             return
         config.pattern = "AFFIX"
         await save_config_to_db()
@@ -1376,7 +1517,7 @@ async def handle_callbacks(callback: CallbackQuery, bot: Bot):
 
     elif action == "wl_use":
         if not is_mtproto_ready():
-            await callback.answer("Connect MTProto credentials first!", show_alert=True)
+            await callback.answer("Send /login +91XXXXXXXXXX first!", show_alert=True)
             return
         pending, _ = await get_wordlist_stats()
         if pending == 0:
@@ -1445,7 +1586,7 @@ async def handle_callbacks(callback: CallbackQuery, bot: Bot):
 
     elif action == "set_autoclaim":
         if not is_mtproto_ready():
-            await callback.answer("Connect API_ID, API_HASH & SESSION_STRING first!", show_alert=True)
+            await callback.answer("Send /login +91XXXXXXXXXX first!", show_alert=True)
             return
         config.auto_claim = not config.auto_claim
         await save_config_to_db()
@@ -1486,17 +1627,18 @@ async def main():
     global tg_client
     await init_db()
 
-    if TELETHON_AVAILABLE and API_ID and API_HASH and SESSION_STRING:
-        tg_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
+    active_session = ENV_SESSION_STRING or config.session_string
+    if TELETHON_AVAILABLE and API_ID and API_HASH and active_session:
+        tg_client = TelegramClient(StringSession(active_session), API_ID, API_HASH)
         await tg_client.connect()
         if await tg_client.is_user_authorized():
-            logger.info("Telethon MTProto client connected & authorized (Layer 3 + Auto-Claim active).")
+            logger.info("Telethon MTProto client connected & authorized.")
         else:
-            logger.error("SESSION_STRING is invalid or expired! Regenerate it with gen_session.py.")
+            logger.warning("Stored session expired. Send /login in Telegram to reconnect.")
             await tg_client.disconnect()
             tg_client = None
     else:
-        logger.warning("MTProto credentials missing. Set API_ID, API_HASH, and SESSION_STRING to start scanning.")
+        logger.info("Waiting for /login in Telegram chat to bind MTProto session.")
 
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher()
@@ -1507,7 +1649,6 @@ async def main():
         try:
             loop.add_signal_handler(sig, lambda: asyncio.create_task(shutdown_cleanup()))
         except NotImplementedError:
-            # Windows fallback
             pass
 
     try:
