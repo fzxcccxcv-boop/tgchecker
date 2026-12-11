@@ -1,8 +1,10 @@
 import asyncio
 import io
 import logging
+import os
 import random
 import re
+import signal
 import string
 import time
 from dataclasses import dataclass
@@ -14,6 +16,13 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
+
 # Optional SOCKS4/SOCKS5/HTTP proxy connector support
 try:
     from aiohttp_socks import ProxyConnector
@@ -22,7 +31,7 @@ try:
 except ImportError:
     SOCKS_AVAILABLE = False
 
-# Layer 3 & Auto-Claim: Telethon MTProto imports
+# Mandatory Layer 3 & Auto-Claim: Telethon MTProto imports
 try:
     from telethon import TelegramClient
     from telethon.errors import (
@@ -43,16 +52,30 @@ except ImportError:
     TELETHON_AVAILABLE = False
 
 # =====================================================================
-# CONFIGURATION
+# CONFIGURATION (LOADS FROM RAILWAY ENV VARS OR LOCAL .env)
 # =====================================================================
-BOT_TOKEN = "9190735470:AAHYshFtbyUL6FEKVdaPtBAqzf0P_ql8l-g"
-ADMIN_ID = 8836650508 # Your numeric Telegram User ID
-DB_PATH = "hunter_data.db"
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9190735470:AAHYshFtbyUL6FEKVdaPtBAqzf0P_ql8l-g").strip()
+ADMIN_ID = int(os.getenv("ADMIN_ID", "8836650508").strip() or "0")
 
-# Paste credentials from gen_session.py for Layer 3 MTProto & Auto-Claim
-API_ID = 0
-API_HASH = ""
-SESSION_STRING = ""
+
+def resolve_db_path() -> str:
+    requested = os.getenv("DB_PATH", "/data/hunter_data.db").strip() or "hunter_data.db"
+    parent = os.path.dirname(requested)
+    if parent:
+        try:
+            os.makedirs(parent, exist_ok=True)
+            return requested
+        except OSError:
+            return "hunter_data.db"
+    return requested
+
+
+DB_PATH = resolve_db_path()
+
+# Required for Layer 3 MTProto verification & Auto-Claiming
+API_ID = int(os.getenv("API_ID", "34308628").strip() or "0")
+API_HASH = os.getenv("API_HASH", "d99006bc3ac1a2cf7e9c164c0d22e3fc").strip()
+SESSION_STRING = os.getenv("SESSION_STRING", "").strip()
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("RareHunterPro")
@@ -83,7 +106,6 @@ class HunterConfig:
     prefix: str = ""
     suffix: str = ""
     use_fragment: bool = True
-    use_mtproto: bool = False
     use_proxies: bool = False
     auto_pin: bool = True
     auto_claim: bool = False
@@ -115,6 +137,10 @@ USER_AGENTS = [
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/17.5 Safari/605.1.15",
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/127.0.0.0 Safari/537.36",
 ]
+
+
+def is_mtproto_ready() -> bool:
+    return bool(TELETHON_AVAILABLE and tg_client and tg_client.is_connected())
 
 
 # =====================================================================
@@ -192,8 +218,6 @@ async def load_state_from_db():
                 config.suffix = rows["suffix"]
             if "use_fragment" in rows:
                 config.use_fragment = rows["use_fragment"] == "1"
-            if "use_mtproto" in rows:
-                config.use_mtproto = rows["use_mtproto"] == "1"
             if "use_proxies" in rows:
                 config.use_proxies = rows["use_proxies"] == "1"
             if "auto_pin" in rows:
@@ -224,7 +248,6 @@ async def save_config_to_db():
         ("prefix", config.prefix),
         ("suffix", config.suffix),
         ("use_fragment", "1" if config.use_fragment else "0"),
-        ("use_mtproto", "1" if config.use_mtproto else "0"),
         ("use_proxies", "1" if config.use_proxies else "0"),
         ("auto_pin", "1" if config.auto_pin else "0"),
         ("auto_claim", "1" if config.auto_claim else "0"),
@@ -236,22 +259,25 @@ async def save_config_to_db():
 
 
 async def sync_stats_to_db():
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            """
-            UPDATE stats
-            SET total_checked = ?, taken_count = ?, fragment_filtered = ?, rate_limits = ?, claimed_count = ?
-            WHERE id = 1
-            """,
-            (
-                stats.total_checked,
-                stats.taken_count,
-                stats.fragment_filtered,
-                stats.rate_limits,
-                stats.claimed_count,
-            ),
-        )
-        await db.commit()
+    try:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                """
+                UPDATE stats
+                SET total_checked = ?, taken_count = ?, fragment_filtered = ?, rate_limits = ?, claimed_count = ?
+                WHERE id = 1
+                """,
+                (
+                    stats.total_checked,
+                    stats.taken_count,
+                    stats.fragment_filtered,
+                    stats.rate_limits,
+                    stats.claimed_count,
+                ),
+            )
+            await db.commit()
+    except Exception as e:
+        logger.error(f"Failed to sync stats to SQLite: {e}")
 
 
 async def save_found_username(username: str, pattern: str, status: str, claimed_to: str = ""):
@@ -286,12 +312,6 @@ async def get_found_count() -> int:
 # PROXY ROTATION POOL (SQLITE + ROUND-ROBIN)
 # =====================================================================
 def normalize_proxy_line(raw: str) -> Optional[str]:
-    """
-    Normalizes common proxy formats into standard URLs:
-    - http://user:pass@ip:port or socks5://ip:port -> kept as-is
-    - ip:port -> http://ip:port
-    - ip:port:user:pass -> http://user:pass@ip:port
-    """
     line = raw.strip()
     if not line or line.startswith("#"):
         return None
@@ -308,7 +328,6 @@ def normalize_proxy_line(raw: str) -> Optional[str]:
 
 
 def mask_proxy(proxy_url: str) -> str:
-    """Masks credentials for safe display in Telegram messages."""
     if "@" in proxy_url:
         scheme, rest = proxy_url.split("://", 1)
         _, host_port = rest.rsplit("@", 1)
@@ -453,10 +472,6 @@ def sanitize_affix(raw: str, is_prefix: bool) -> str:
 
 
 def generate_affix_username(prefix: str, suffix: str) -> str:
-    """
-    Generates rare, pronounceable or crisp handles around configured prefix/suffix
-    while obeying Telegram's 5-32 char and underscore placement rules.
-    """
     fixed_len = len(prefix) + len(suffix)
     min_filler = max(1, 5 - fixed_len)
     max_filler = max(min_filler, min(4, 7 - fixed_len))
@@ -464,24 +479,24 @@ def generate_affix_username(prefix: str, suffix: str) -> str:
 
     chars: List[str] = []
     for i in range(filler_len):
-        # Alternate consonants and vowels for clean, readable handles
         pool = CONSONANTS if i % 2 == 0 else VOWELS
         chars.append(random.choice(pool))
 
-    # Ensure valid starting character if no prefix is set
     if not prefix and chars[0] not in string.ascii_lowercase:
         chars[0] = random.choice(string.ascii_lowercase)
 
-    # Ensure valid ending character if no suffix is set
     if not suffix and chars[-1] == "_":
         chars[-1] = random.choice(string.ascii_lowercase)
 
     candidate = f"{prefix}{''.join(chars)}{suffix}"
     candidate = re.sub(r"_+", "_", candidate)
 
-    # Pad if underscore collapsing shortened length below 5
     while len(candidate) < 5:
-        candidate = f"{candidate[:-1]}{random.choice(CONSONANTS)}{candidate[-1]}" if suffix else f"{candidate}{random.choice(VOWELS)}"
+        candidate = (
+            f"{candidate[:-1]}{random.choice(CONSONANTS)}{candidate[-1]}"
+            if suffix
+            else f"{candidate}{random.choice(VOWELS)}"
+        )
 
     return candidate[:32]
 
@@ -518,11 +533,14 @@ def generate_pattern_username(pattern: str) -> str:
 
 
 # =====================================================================
-# MULTI-API VERIFICATION & MTPROTO AUTO-CLAIM ENGINE
+# 3-LAYER VERIFICATION & MTPROTO AUTO-CLAIM ENGINE
 # =====================================================================
 def build_session_for_proxy(proxy_url: Optional[str]) -> aiohttp.ClientSession:
     if proxy_url and SOCKS_AVAILABLE:
-        connector = ProxyConnector.from_url(proxy_url, ssl=False)
+        try:
+            connector = ProxyConnector.from_url(proxy_url, ssl=False)
+        except TypeError:
+            connector = ProxyConnector.from_url(proxy_url)
         return aiohttp.ClientSession(connector=connector)
     connector = aiohttp.TCPConnector(limit=10, ssl=False)
     return aiohttp.ClientSession(connector=connector)
@@ -595,9 +613,12 @@ async def check_fragment_web(
 
 
 async def check_mtproto_api(username: str) -> Tuple[bool, str]:
-    global tg_client
-    if not (TELETHON_AVAILABLE and tg_client and tg_client.is_connected()):
-        return True, "MTPROTO_DISABLED"
+    """
+    Layer 3: Direct MTProto account.CheckUsernameRequest.
+    Strictly returns False if Telethon is disconnected so web-only false positives never pass.
+    """
+    if not is_mtproto_ready():
+        return False, "MTPROTO_NOT_CONNECTED"
 
     try:
         is_available = await tg_client(CheckUsernameRequest(username=username))
@@ -617,8 +638,7 @@ async def check_mtproto_api(username: str) -> Tuple[bool, str]:
 
 
 async def claim_username_mtproto(username: str) -> Tuple[bool, str]:
-    global tg_client
-    if not (TELETHON_AVAILABLE and tg_client and tg_client.is_connected()):
+    if not is_mtproto_ready():
         return False, "MTProto client not connected"
 
     try:
@@ -640,14 +660,14 @@ async def claim_username_mtproto(username: str) -> Tuple[bool, str]:
             stats.claimed_count += 1
             config.auto_claim = False
             await save_config_to_db()
-            return True, "Profile Account (Auto-Claim paused to protect handle)"
+            return True, "Profile Account (Auto-Claim paused)"
 
     except ChannelsAdminPublicTooMuchError:
         config.auto_claim = False
         await save_config_to_db()
         return False, "Max public channels reached on account (Auto-Claim disabled)"
     except UsernameOccupiedError:
-        return False, "Sniped by another user milliseconds earlier"
+        return False, "Claimed by another user milliseconds earlier"
     except UsernameInvalidError:
         return False, "Handle reserved or restricted by Telegram"
     except FloodWaitError as e:
@@ -665,6 +685,7 @@ async def verify_username(
     username: str,
     proxy_url: Optional[str],
 ) -> Tuple[bool, str]:
+    # Layer 1: Fast t.me web pre-filter
     tme_free, tme_reason = await check_tme_web(session, username, proxy_url)
     if tme_reason in ("RATE_LIMITED", "PROXY_ERROR", "NETWORK_ERROR"):
         return False, tme_reason
@@ -672,6 +693,7 @@ async def verify_username(
         stats.taken_count += 1
         return False, tme_reason
 
+    # Layer 2: Fragment NFT registry filter
     if config.use_fragment:
         frag_clear, frag_reason = await check_fragment_web(session, username, proxy_url)
         if frag_reason == "RATE_LIMITED":
@@ -680,17 +702,18 @@ async def verify_username(
             stats.fragment_filtered += 1
             return False, frag_reason
 
-    if config.use_mtproto or config.auto_claim:
-        mtp_free, mtp_reason = await check_mtproto_api(username)
-        if not mtp_free:
+    # Layer 3: Mandatory MTProto server check (prevents false positives)
+    mtp_free, mtp_reason = await check_mtproto_api(username)
+    if not mtp_free:
+        if mtp_reason in ("TAKEN_MTPROTO", "OCCUPIED_MTPROTO", "INVALID_OR_RESERVED"):
             stats.taken_count += 1
-            return False, mtp_reason
+        return False, mtp_reason
 
     return True, "RARE_AVAILABLE"
 
 
 # =====================================================================
-# CONTINUOUS BACKGROUND HUNTER WORKER WITH SESSION-CACHED PROXY ROTATION
+# CONTINUOUS BACKGROUND HUNTER WORKER
 # =====================================================================
 async def hunter_worker(bot: Bot, chat_id: int):
     global proxy_index
@@ -703,6 +726,19 @@ async def hunter_worker(bot: Bot, chat_id: int):
 
     try:
         while stats.running:
+            if not is_mtproto_ready():
+                stats.running = False
+                await sync_stats_to_db()
+                await bot.send_message(
+                    chat_id,
+                    "⚠️ **Hunter Paused — MTProto Disconnected!**\n\n"
+                    "Layer 3 MTProto verification is required to prevent taken-username false positives.\n"
+                    "Set `API_ID`, `API_HASH`, and `SESSION_STRING` in your environment variables and redeploy.",
+                    reply_markup=main_keyboard(),
+                    parse_mode="Markdown",
+                )
+                return
+
             current_pattern = config.pattern
 
             if current_pattern == "WORDLIST":
@@ -720,7 +756,6 @@ async def hunter_worker(bot: Bot, chat_id: int):
             else:
                 username = generate_pattern_username(current_pattern)
 
-            # Pick rotated proxy if enabled
             selected_proxy: Optional[str] = None
             if config.use_proxies:
                 active_proxies = await get_active_proxies()
@@ -747,7 +782,6 @@ async def hunter_worker(bot: Bot, chat_id: int):
                 checks_since_sync = 0
 
             if reason == "PROXY_ERROR":
-                # Drop broken session and rotate immediately to next proxy
                 bad_session = session_pool.pop(pool_key, None)
                 if bad_session and not bad_session.closed:
                     await bad_session.close()
@@ -759,7 +793,7 @@ async def hunter_worker(bot: Bot, chat_id: int):
                 continue
 
             if is_available:
-                claim_status_line = "⚡ *Claim it manually in Telegram Settings!*"
+                claim_status_line = "⚡ *Claim it immediately in Telegram Settings!*"
                 db_status = "FOUND"
                 claimed_to = ""
 
@@ -776,9 +810,7 @@ async def hunter_worker(bot: Bot, chat_id: int):
                 await save_found_username(username, current_pattern, db_status, claimed_to)
                 await sync_stats_to_db()
 
-                layer_info = "Web" + (" + Fragment" if config.use_fragment else "") + (
-                    " + MTProto" if (config.use_mtproto or config.auto_claim) else ""
-                )
+                layer_info = "Web" + (" + Fragment" if config.use_fragment else "") + " + MTProto"
                 alert_text = (
                     f"🔥 **RARE USERNAME FOUND!**\n\n"
                     f"▸ **Handle:** `@{username}`\n"
@@ -797,6 +829,7 @@ async def hunter_worker(bot: Bot, chat_id: int):
             await asyncio.sleep(config.delay)
 
     finally:
+        stats.running = False
         for sess in session_pool.values():
             if not sess.closed:
                 await sess.close()
@@ -830,7 +863,7 @@ def main_keyboard() -> InlineKeyboardMarkup:
 
 def settings_keyboard() -> InlineKeyboardMarkup:
     frag_status = "ON ✅" if config.use_fragment else "OFF ❌"
-    mtp_status = "ON ✅" if config.use_mtproto else "OFF ❌"
+    mtp_status = "CONNECTED ✅" if is_mtproto_ready() else "DISCONNECTED ❌"
     proxy_status = "ON ✅" if config.use_proxies else "OFF ❌"
     claim_status = "ON ✅" if config.auto_claim else "OFF ❌"
     pin_status = "ON ✅" if config.auto_pin else "OFF ❌"
@@ -840,9 +873,9 @@ def settings_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [InlineKeyboardButton(text=f"🎯 Mode: {config.pattern}", callback_data="set_pattern")],
             [InlineKeyboardButton(text=f"⏱ Delay: {config.delay}s", callback_data="set_delay")],
+            [InlineKeyboardButton(text=f"🛰 MTProto Layer 3: {mtp_status}", callback_data="set_mtp_info")],
             [InlineKeyboardButton(text=f"🌐 Proxy Rotation: {proxy_status}", callback_data="set_proxies")],
             [InlineKeyboardButton(text=f"💎 Fragment Filter: {frag_status}", callback_data="set_frag")],
-            [InlineKeyboardButton(text=f"🛰 MTProto Check: {mtp_status}", callback_data="set_mtp")],
             [InlineKeyboardButton(text=f"🤖 Auto-Claim MTProto: {claim_status}", callback_data="set_autoclaim")],
             [InlineKeyboardButton(text=f"📌 Claim Target: {target_label}", callback_data="set_target")],
             [InlineKeyboardButton(text=f"📍 Auto-Pin Finds: {pin_status}", callback_data="set_pin")],
@@ -895,20 +928,22 @@ async def format_stats_text() -> str:
     recent_str = ", ".join([f"`@{u}`" for u, _, _ in recent]) or "`None yet`"
 
     status_badge = "🟢 RUNNING" if stats.running else "🔴 STOPPED"
+    mtp_badge = "CONNECTED ✅" if is_mtproto_ready() else "DISCONNECTED ❌"
     affix_preview = f"`{config.prefix or 'none'}` + `[rand]` + `{config.suffix or 'none'}`"
 
     return (
         f"📊 **RARE USERNAME HUNTER — PERSISTENT STATS**\n\n"
         f"▸ **Status:** {status_badge}\n"
+        f"▸ **MTProto Layer 3:** `{mtp_badge}`\n"
         f"▸ **Active Mode:** `{config.pattern}`\n"
         f"▸ **Affix Config:** {affix_preview}\n"
         f"▸ **Last Checked:** `{stats.last_checked}`\n"
         f"▸ **Active Route:** `{stats.active_proxy}`\n"
         f"▸ **Proxies Pool:** `{px_active}` active / `{px_dead}` dead\n"
         f"▸ **Total Checked (All-Time):** `{stats.total_checked:,}`\n"
-        f"▸ **Saved Rare Finds:** `{found_total}`\n"
+        f"▸ **Verified Rare Finds:** `{found_total}`\n"
         f"▸ **Auto-Claimed via MTProto:** `{stats.claimed_count}`\n"
-        f"▸ **Taken (t.me/MTProto):** `{stats.taken_count:,}`\n"
+        f"▸ **Taken (Web/MTProto):** `{stats.taken_count:,}`\n"
         f"▸ **Fragment Filtered:** `{stats.fragment_filtered:,}`\n"
         f"▸ **Rate Limits / Proxy Errs:** `{stats.rate_limits}` / `{stats.proxy_errors}`\n"
         f"▸ **Wordlist Queue:** `{wl_pending:,}` pending / `{wl_done:,}` checked\n"
@@ -921,19 +956,25 @@ async def format_stats_text() -> str:
 # COMMAND, FILE UPLOAD & CALLBACK HANDLERS
 # =====================================================================
 def is_authorized(user_id: int) -> bool:
-    return user_id == ADMIN_ID
+    return ADMIN_ID == 0 or user_id == ADMIN_ID
 
 
 @router.message(Command("start", "help"))
 async def handle_start(message: Message):
     if not is_authorized(message.from_user.id):
         return
+    mtp_note = (
+        "🛰 **MTProto Layer 3:** `CONNECTED ✅` (Zero false positives)"
+        if is_mtproto_ready()
+        else "⚠️ **MTProto Layer 3:** `DISCONNECTED ❌` (Add `API_ID`, `API_HASH`, `SESSION_STRING` to start)"
+    )
     await message.answer(
-        "⚡ **Rare Telegram Username Hunter Pro**\n\n"
+        f"⚡ **Rare Telegram Username Hunter Pro**\n"
+        f"{mtp_note}\n\n"
         "• `/chk` — Start continuous scanning\n"
         "• `/stop` — Pause scanner & save progress\n"
         "• `/stats` — Live counters, proxy status & claim stats\n"
-        "• `/settings` — Patterns, delay, proxies, MTProto & Auto-Claim\n"
+        "• `/settings` — Patterns, delay, proxies & MTProto Auto-Claim\n"
         "• `/prefix <text>` & `/suffix <text>` — Configure affix generator\n"
         "• `/proxies` — Add HTTP/SOCKS5 proxies or upload `proxies.txt`\n"
         "• `/wordlist` — Add custom handles or upload `wordlist.txt`",
@@ -947,6 +988,17 @@ async def handle_chk(message: Message, bot: Bot):
     if not is_authorized(message.from_user.id):
         return
     global hunter_task
+
+    if not is_mtproto_ready():
+        await message.answer(
+            "❌ **Cannot Start — MTProto Layer 3 Not Connected!**\n\n"
+            "Without MTProto (`API_ID`, `API_HASH`, `SESSION_STRING`), web-only checks report taken/banned handles as free.\n"
+            "Add your credentials in Railway **Variables** and redeploy.",
+            reply_markup=main_keyboard(),
+            parse_mode="Markdown",
+        )
+        return
+
     if stats.running and hunter_task and not hunter_task.done():
         await message.answer("⚠️ Hunter is already running! Check `/stats`.", parse_mode="Markdown")
         return
@@ -960,6 +1012,7 @@ async def handle_chk(message: Message, bot: Bot):
     await message.answer(
         f"🚀 **Continuous Hunter Started!**\n"
         f"▸ **Mode:** `{PATTERNS[config.pattern]}`\n"
+        f"▸ **Verification:** `Web + Fragment + MTProto`\n"
         f"▸ **Delay:** `{config.delay}s`\n"
         f"▸ **Proxy Rotation:** `{'ON' if config.use_proxies else 'OFF'}`\n"
         f"▸ **Action:** {claim_note}",
@@ -1107,7 +1160,7 @@ async def handle_txt_upload(message: Message, bot: Bot):
         return
 
     doc = message.document
-    if not doc.file_name.lower().endswith(".txt"):
+    if not doc.file_name or not doc.file_name.lower().endswith(".txt"):
         await message.answer("⚠️ Please upload a plain `.txt` file (wordlist or proxy list).", parse_mode="Markdown")
         return
 
@@ -1115,7 +1168,6 @@ async def handle_txt_upload(message: Message, bot: Bot):
     await bot.download(doc, destination=buffer)
     raw_text = buffer.getvalue().decode("utf-8", errors="ignore")
 
-    # Auto-detect proxy list vs username wordlist
     sample_lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()][:10]
     is_proxy_file = "prox" in doc.file_name.lower() or any(":" in ln for ln in sample_lines)
 
@@ -1166,11 +1218,18 @@ async def handle_callbacks(callback: CallbackQuery, bot: Bot):
     action = callback.data
 
     if action == "cmd_start":
+        if not is_mtproto_ready():
+            await callback.answer(
+                "MTProto disconnected! Set API_ID, API_HASH & SESSION_STRING in Railway Variables first.",
+                show_alert=True,
+            )
+            return
         if not stats.running:
             hunter_task = asyncio.create_task(hunter_worker(bot, callback.message.chat.id))
             await callback.answer("Hunter started!")
         await callback.message.edit_text(
-            "🚀 **Continuous Hunter Active**\nScanning in background and saving progress to SQLite...",
+            "🚀 **Continuous Hunter Active (3-Layer MTProto Verified)**\n"
+            "Scanning in background and saving progress to SQLite...",
             reply_markup=main_keyboard(),
             parse_mode="Markdown",
         )
@@ -1200,11 +1259,11 @@ async def handle_callbacks(callback: CallbackQuery, bot: Bot):
         if recent:
             lines = []
             for uname, status, target in recent:
-                badge = f"✅ Claimed ({target})" if status == "CLAIMED" else f"• {status}"
+                badge = f"✅ Claimed (`{target}`)" if status == "CLAIMED" else f"• `{status}`"
                 lines.append(f"`@{uname}` — {badge}")
             hits_text = "\n".join(lines)
         else:
-            hits_text = "_No rare usernames recorded in SQLite yet._"
+            hits_text = "_No MTProto-verified rare usernames recorded yet._"
 
         await callback.answer()
         await callback.message.edit_text(
@@ -1221,6 +1280,15 @@ async def handle_callbacks(callback: CallbackQuery, bot: Bot):
             parse_mode="Markdown",
         )
 
+    elif action == "set_mtp_info":
+        if is_mtproto_ready():
+            await callback.answer("Layer 3 MTProto is active and verifying every hit!", show_alert=True)
+        else:
+            await callback.answer(
+                "MTProto is disconnected! Add API_ID, API_HASH & SESSION_STRING in environment variables.",
+                show_alert=True,
+            )
+
     elif action == "cmd_affix":
         sample = generate_affix_username(config.prefix, config.suffix)
         await callback.answer()
@@ -1235,6 +1303,9 @@ async def handle_callbacks(callback: CallbackQuery, bot: Bot):
         )
 
     elif action == "affix_use":
+        if not is_mtproto_ready():
+            await callback.answer("Connect MTProto credentials first!", show_alert=True)
+            return
         config.pattern = "AFFIX"
         await save_config_to_db()
         if not stats.running:
@@ -1304,6 +1375,9 @@ async def handle_callbacks(callback: CallbackQuery, bot: Bot):
         )
 
     elif action == "wl_use":
+        if not is_mtproto_ready():
+            await callback.answer("Connect MTProto credentials first!", show_alert=True)
+            return
         pending, _ = await get_wordlist_stats()
         if pending == 0:
             await callback.answer("Wordlist queue is empty! Upload a .txt file first.", show_alert=True)
@@ -1369,22 +1443,11 @@ async def handle_callbacks(callback: CallbackQuery, bot: Bot):
         await callback.answer(f"Fragment Filter: {'ON' if config.use_fragment else 'OFF'}")
         await callback.message.edit_reply_markup(reply_markup=settings_keyboard())
 
-    elif action == "set_mtp":
-        if not (TELETHON_AVAILABLE and API_ID and API_HASH and SESSION_STRING):
-            await callback.answer("Configure API_ID, API_HASH & SESSION_STRING in bot.py first!", show_alert=True)
-            return
-        config.use_mtproto = not config.use_mtproto
-        await save_config_to_db()
-        await callback.answer(f"MTProto Check: {'ON' if config.use_mtproto else 'OFF'}")
-        await callback.message.edit_reply_markup(reply_markup=settings_keyboard())
-
     elif action == "set_autoclaim":
-        if not (TELETHON_AVAILABLE and API_ID and API_HASH and SESSION_STRING):
-            await callback.answer("Configure API_ID, API_HASH & SESSION_STRING in bot.py first!", show_alert=True)
+        if not is_mtproto_ready():
+            await callback.answer("Connect API_ID, API_HASH & SESSION_STRING first!", show_alert=True)
             return
         config.auto_claim = not config.auto_claim
-        if config.auto_claim:
-            config.use_mtproto = True
         await save_config_to_db()
         await callback.answer(f"Auto-Claim: {'ON' if config.auto_claim else 'OFF'}")
         await callback.message.edit_reply_markup(reply_markup=settings_keyboard())
@@ -1403,23 +1466,55 @@ async def handle_callbacks(callback: CallbackQuery, bot: Bot):
 
 
 # =====================================================================
-# ENTRYPOINT
+# ENTRYPOINT & GRACEFUL SHUTDOWN
 # =====================================================================
+async def shutdown_cleanup():
+    stats.running = False
+    if hunter_task and not hunter_task.done():
+        hunter_task.cancel()
+        try:
+            await hunter_task
+        except asyncio.CancelledError:
+            pass
+    await sync_stats_to_db()
+    if tg_client and tg_client.is_connected():
+        await tg_client.disconnect()
+    logger.info("SQLite stats flushed and clients disconnected cleanly.")
+
+
 async def main():
     global tg_client
     await init_db()
 
     if TELETHON_AVAILABLE and API_ID and API_HASH and SESSION_STRING:
         tg_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
-        await tg_client.start()
-        logger.info("Telethon MTProto client connected (Layer 3 + Auto-Claim ready).")
+        await tg_client.connect()
+        if await tg_client.is_user_authorized():
+            logger.info("Telethon MTProto client connected & authorized (Layer 3 + Auto-Claim active).")
+        else:
+            logger.error("SESSION_STRING is invalid or expired! Regenerate it with gen_session.py.")
+            await tg_client.disconnect()
+            tg_client = None
+    else:
+        logger.warning("MTProto credentials missing. Set API_ID, API_HASH, and SESSION_STRING to start scanning.")
 
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher()
     dp.include_router(router)
 
-    logger.info("Rare Username Hunter Pro started with SQLite, Affix Mode & Proxy Rotation.")
-    await dp.start_polling(bot)
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, lambda: asyncio.create_task(shutdown_cleanup()))
+        except NotImplementedError:
+            # Windows fallback
+            pass
+
+    try:
+        logger.info(f"Rare Username Hunter Pro started (DB: {DB_PATH}).")
+        await dp.start_polling(bot)
+    finally:
+        await shutdown_cleanup()
 
 
 if __name__ == "__main__":
