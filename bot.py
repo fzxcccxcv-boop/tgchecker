@@ -46,7 +46,7 @@ except ImportError:
 # CONFIGURATION
 # =====================================================================
 BOT_TOKEN = "9190735470:AAHYshFtbyUL6FEKVdaPtBAqzf0P_ql8l-g"
-ADMIN_ID = 123456789  # Your numeric Telegram User ID
+ADMIN_ID = 8836650508 # Your numeric Telegram User ID
 DB_PATH = "hunter_data.db"
 
 # Paste credentials from gen_session.py for Layer 3 MTProto & Auto-Claim
